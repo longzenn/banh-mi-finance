@@ -137,6 +137,7 @@ let state = {
     type: 'expense', // 'expense' | 'income'
     description: '',
     category: '',
+    categoryManual: false, // true khi người dùng tự chạm chọn danh mục, app sẽ không tự đổi nữa
     date: getRelativeDateString(0),
     member: 'Nong',
     amountRaw: '0', // Chuỗi biểu thức gõ trên bàn phím (ví dụ: '20000+5000')
@@ -1438,6 +1439,7 @@ function openTransactionModal(txId = null) {
     state.txForm.type = tx.type;
     state.txForm.description = tx.description;
     state.txForm.category = tx.category;
+    state.txForm.categoryManual = true; // Đang sửa giao dịch cũ: giữ nguyên danh mục, không tự chọn lại
     state.txForm.date = tx.date;
     state.txForm.member = tx.member;
     state.txForm.amountVal = tx.amount;
@@ -1473,6 +1475,7 @@ function resetForm() {
   // Chọn mặc định danh mục đầu tiên của loại 'expense'
   const firstCat = state.categories.find(c => c.type === 'expense');
   state.txForm.category = firstCat ? firstCat.name : '';
+  state.txForm.categoryManual = false;
 }
 
 function updateModalUI() {
@@ -1627,9 +1630,146 @@ function renderModalCategories() {
   grid.querySelectorAll('.modal-cat-tag').forEach(tag => {
     tag.addEventListener('click', () => {
       state.txForm.category = tag.getAttribute('data-cat-name');
+      state.txForm.categoryManual = true; // Người dùng đã tự chọn, app không tự đổi nữa
       renderModalCategories();
     });
   });
+}
+
+// ==========================================================================
+// TỰ CHỌN DANH MỤC THEO DIỄN GIẢI GIAO DỊCH
+// Thứ tự ưu tiên: (1) diễn giải trùng nguyên văn với giao dịch cũ thì lấy
+// danh mục hay dùng nhất cho diễn giải đó, (2) từ khóa quen thuộc,
+// (3) diễn giải cũ chứa nhau một phần và thắng rõ ràng. Không đoán được
+// thì để nguyên danh mục đang chọn, người dùng tự chạm chọn như cũ.
+// ==========================================================================
+
+// Chuẩn hóa diễn giải để so khớp: chữ thường, bỏ dấu tiếng Việt, gọn khoảng trắng
+function normalizeDescriptionText(text) {
+  return (text || '')
+    .toLowerCase()
+    .replace(/đ/g, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Từ khóa theo danh mục (đã bỏ dấu). Quy tắc cụ thể đứng trước quy tắc chung.
+// Chỉ áp dụng khi danh mục đó thật sự tồn tại trong danh sách của người dùng.
+const CATEGORY_KEYWORD_RULES = [
+  { type: 'expense', category: 'Điện', keywords: ['tien dien', 'dien sinh hoat', 'hoa don dien'] },
+  { type: 'expense', category: 'Nước', keywords: ['tien nuoc', 'nuoc sinh hoat', 'hoa don nuoc'] },
+  { type: 'expense', category: 'Tiền nhà + Giúp việc', keywords: ['tien nha', 'thue nha', 'giup viec', 'tien rac', 'phi quan ly'] },
+  { type: 'expense', category: 'Tiền học BM', keywords: ['hoc phi', 'tien hoc', 'truong', 'lop hoc', 'sach vo', 'dong phuc'] },
+  { type: 'expense', category: 'Gửi tiết kiệm', keywords: ['tiet kiem', 'so tiet kiem'] },
+  { type: 'expense', category: 'Cho nhà ngoại', keywords: ['nha ngoai', 'ba ngoai', 'cho ngoai', 'gui ngoai'] },
+  { type: 'expense', category: 'Cho mượn', keywords: ['cho muon'] },
+  { type: 'expense', category: 'Quà cáp hiếu hỉ', keywords: ['hieu hi', 'dam cuoi', 'mung cuoi', 'sinh nhat', 'qua tang', 'qua bieu'] },
+  { type: 'expense', category: 'Du lịch', keywords: ['du lich', 'khach san', 've may bay', 'resort', 'homestay', 'tour'] },
+  { type: 'expense', category: 'Siêu thị - Chi cho gia đình', keywords: ['sieu thi', 'emart', 'gs25', 'kingfood', 'coopmart', 'bach hoa', 'winmart', 'lotte', 'aeon', 'tap hoa', 'di cho'] },
+  { type: 'expense', category: 'Xăng - Đi lại', keywords: ['xang', 'gui xe', 'grab', 'taxi', 'xanh sm', 've xe', 'sua xe', 'thay nhot', 'rua xe', 'phi gui xe'] },
+  { type: 'expense', category: 'Sức khỏe', keywords: ['thuoc', 'kham benh', 'benh vien', 'nha khoa', 'tiem chung', 'vac xin', 'kham rang', 'kham mat'] },
+  { type: 'expense', category: 'Giải trí', keywords: ['xem phim', 've phim', 'netflix', 'spotify', 'karaoke', 'choi game', 'game'] },
+  { type: 'expense', category: 'Mua sắm', keywords: ['dien thoai', 'shopee', 'lazada', 'tiki', 'ao quan', 'giay dep', 'mua sam', 'dong ho', 'ao', 'quan', 'giay', 'dep', 'vay'] },
+  { type: 'expense', category: 'Nhà cửa', keywords: ['tien dien', 'tien nuoc', 'tien nha', 'thue nha', 'internet', 'wifi', 'tien rac', 'sua nha'] },
+  { type: 'expense', category: 'Học tập', keywords: ['hoc phi', 'khoa hoc', 'sach giao khoa', 'hoc tieng'] },
+  { type: 'expense', category: 'Ăn uống', keywords: ['ca phe', 'cafe', 'cf', 'tra sua', 'banh mi', 'com tam', 'com trua', 'an sang', 'an trua', 'an toi', 'highlands', 'katinat', 'phuc long', 'starbucks', 'nha hang', 'quan an', 'bun bo', 'pho bo', 'hu tiu', 'banh bao', 'com', 'pho', 'bun', 'chao', 'xoi', 'banh', 'kem', 'pizza', 'burger', 'sushi', 'lau', 'nuong'] },
+  { type: 'income', category: 'Lương', keywords: ['luong', 'tien luong'] },
+  { type: 'income', category: 'Thưởng', keywords: ['thuong', 'bonus'] },
+  { type: 'income', category: 'Quà tặng', keywords: ['qua tang', 'li xi', 'duoc tang'] }
+];
+
+function suggestCategoryForDescription(description, type) {
+  const query = normalizeDescriptionText(description);
+  if (query.length < 2) return null;
+
+  const validCats = state.categories.filter(c => c.type === type).map(c => c.name);
+  if (validCats.length === 0) return null;
+
+  const exactVotes = {};
+  const containsVotes = {};
+
+  state.transactions.forEach(tx => {
+    if (tx.type !== type) return;
+    const past = normalizeDescriptionText(tx.description);
+    if (!past) return;
+
+    if (past === query) {
+      exactVotes[tx.category] = (exactVotes[tx.category] || 0) + 1;
+    } else if (query.length >= 3 && (past.startsWith(query) || query.startsWith(past))) {
+      if (Math.min(past.length, query.length) / Math.max(past.length, query.length) >= 0.35) {
+        containsVotes[tx.category] = (containsVotes[tx.category] || 0) + 2;
+      }
+    } else if (query.length >= 4 && (past.includes(query) || query.includes(past))) {
+      if (Math.min(past.length, query.length) / Math.max(past.length, query.length) >= 0.45) {
+        containsVotes[tx.category] = (containsVotes[tx.category] || 0) + 1;
+      }
+    }
+  });
+
+  const pickWinner = (votes) => {
+    let best = null;
+    let bestScore = 0;
+    let secondScore = 0;
+    Object.keys(votes).forEach(cat => {
+      if (votes[cat] > bestScore) {
+        secondScore = bestScore;
+        bestScore = votes[cat];
+        best = cat;
+      } else if (votes[cat] > secondScore) {
+        secondScore = votes[cat];
+      }
+    });
+    return { category: best, score: bestScore, secondScore };
+  };
+
+  // Tầng 1: trùng nguyên văn với giao dịch cũ
+  if (Object.keys(exactVotes).length > 0) {
+    const winner = pickWinner(exactVotes);
+    if (validCats.includes(winner.category)) return winner.category;
+  }
+
+  // Tầng 2: từ khóa quen thuộc (khớp theo nguyên từ/cụm từ)
+  const paddedQuery = ' ' + query + ' ';
+  for (const rule of CATEGORY_KEYWORD_RULES) {
+    if (rule.type !== type || !validCats.includes(rule.category)) continue;
+    if (rule.keywords.some(kw => paddedQuery.includes(' ' + kw + ' '))) {
+      return rule.category;
+    }
+  }
+
+  // Tầng 3: diễn giải cũ chứa nhau một phần, chỉ chọn khi thắng rõ ràng
+  if (Object.keys(containsVotes).length > 0) {
+    const winner = pickWinner(containsVotes);
+    if (validCats.includes(winner.category) && winner.score >= 4 && winner.score >= winner.secondScore * 2) {
+      return winner.category;
+    }
+  }
+
+  return null;
+}
+
+// Tự chọn danh mục theo diễn giải đang gõ, trừ khi người dùng đã tự chạm chọn
+let autoCategoryTimer = null;
+function autoSelectCategoryFromDescription() {
+  if (state.txForm.categoryManual) return;
+
+  const description = document.getElementById('tx-description').value;
+  const suggested = suggestCategoryForDescription(description, state.txForm.type);
+
+  if (suggested && suggested !== state.txForm.category) {
+    state.txForm.category = suggested;
+    renderModalCategories();
+  } else if (!suggested && normalizeDescriptionText(description).length < 2) {
+    // Xóa trống diễn giải thì trả về danh mục mặc định đầu tiên
+    const firstCat = state.categories.find(c => c.type === state.txForm.type);
+    if (firstCat && state.txForm.category !== firstCat.name) {
+      state.txForm.category = firstCat.name;
+      renderModalCategories();
+    }
+  }
 }
 
 // Xử lý logic nhấn phím trên Máy tính ảo
@@ -1719,6 +1859,12 @@ function updateKeyboardVisibility() {
 function saveTransaction() {
   const desc = document.getElementById('tx-description').value.trim() || 'Không có mô tả';
   const dateVal = state.txForm.date;
+
+  // Chạy tự chọn danh mục lần cuối trước khi lưu, phòng trường hợp
+  // người dùng gõ xong bấm Lưu ngay khi bộ hẹn giờ tự chọn chưa kịp chạy
+  if (!state.txForm.id) {
+    autoSelectCategoryFromDescription();
+  }
   
   // Tính toán biểu thức cuối cùng trước khi lưu
   const finalAmount = evaluateExpression(state.txForm.amountRaw);
@@ -2118,18 +2264,25 @@ function registerEventListeners() {
 
   // --- ĐỔI TAB CHI/THU TRÊN BIỂU MẪU NHẬP LIỆU ---
   document.getElementById('modal-tab-expense').addEventListener('click', () => {
+    // Giữ lại diễn giải đang gõ dở, tránh bị updateModalUI ghi đè mất
+    state.txForm.description = document.getElementById('tx-description').value;
     state.txForm.type = 'expense';
-    // Đổi mặc định danh mục đầu tiên
+    // Đổi mặc định danh mục đầu tiên, rồi tự chọn lại theo diễn giải
     const firstCat = state.categories.find(c => c.type === 'expense');
     state.txForm.category = firstCat ? firstCat.name : '';
+    state.txForm.categoryManual = false;
     updateModalUI();
+    autoSelectCategoryFromDescription();
   });
 
   document.getElementById('modal-tab-income').addEventListener('click', () => {
+    state.txForm.description = document.getElementById('tx-description').value;
     state.txForm.type = 'income';
     const firstCat = state.categories.find(c => c.type === 'income');
     state.txForm.category = firstCat ? firstCat.name : '';
+    state.txForm.categoryManual = false;
     updateModalUI();
+    autoSelectCategoryFromDescription();
   });
 
   // --- MỞ BỘ CHỌN NGÀY TỰ VẼ (CALENDAR SHEET) ---
@@ -2187,6 +2340,12 @@ function registerEventListeners() {
   document.getElementById('tx-description').addEventListener('focus', () => {
     state.keyboardActive = false;
     updateKeyboardVisibility();
+  });
+
+  // Gõ diễn giải thì tự chọn danh mục phù hợp (chờ gõ xong 250ms mới chọn)
+  document.getElementById('tx-description').addEventListener('input', () => {
+    clearTimeout(autoCategoryTimer);
+    autoCategoryTimer = setTimeout(autoSelectCategoryFromDescription, 250);
   });
 
   // --- ĐỔI NGƯỜI CHI TRẢ TRÊN FORM (DIALOG PICKER) ---
